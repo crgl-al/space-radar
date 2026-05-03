@@ -1,17 +1,17 @@
 """磁盘分析模块
 
-负责分析扫描结果，生成报告和建议。
+负责分析扫描结果，生成报告和建议（面向普通用户）。
 """
 
 import os
 import hashlib
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
+
 
 from .scanner import FileInfo, ScanResult, format_size
 
@@ -56,7 +56,7 @@ CLEANABLE_PATTERNS = [
 class DuplicateGroup:
     """重复文件组"""
     size: int
-    files: list[str]
+    files: list
     
     @property
     def wasted_space(self) -> int:
@@ -90,51 +90,59 @@ class DiskAnalyzer:
         self._print_largest_files(result, top_n)
     
     def _print_summary(self, result: ScanResult) -> None:
-        """打印摘要信息"""
-        table = Table(title="📊 磁盘扫描摘要", show_header=False, box=None)
-        table.add_column("属性", style="cyan")
-        table.add_column("值", style="green")
-        
-        table.add_row("扫描路径", result.root_path)
-        table.add_row("总大小", format_size(result.total_size))
-        table.add_row("文件数", f"{result.total_files:,}")
-        table.add_row("目录数", f"{result.total_dirs:,}")
-        
-        self.console.print(table)
+        """打印摘要信息（简化中文）"""
+        self.console.print(Panel(
+            f"扫描完成！\n\n"
+            f"一共扫描了 [cyan]{result.total_files:,}[/cyan] 个文件，[cyan]{result.total_dirs:,}[/cyan] 个文件夹\n"
+            f"总共占用空间: [cyan]{format_size(result.total_size)}[/cyan]",
+            title="📊 扫描结果"
+        ))
         self.console.print()
     
     def _print_largest_files(self, result: ScanResult, top_n: int) -> None:
-        """打印最大文件列表"""
+        """打印最大文件列表（简化中文）"""
         if not result.largest_files:
-            self.console.print("[yellow]未发现大于阈值的大文件[/yellow]")
+            self.console.print("[yellow]😊 没找到大文件，你的磁盘还挺干净的！[/yellow]")
             return
         
         table = Table(
-            title=f"📁 最大文件 (Top {min(top_n, len(result.largest_files))})",
+            title=f"📁 最大的文件 (前 {min(top_n, len(result.largest_files))} 个)",
             show_lines=True
         )
         table.add_column("序号", justify="right", style="dim")
         table.add_column("大小", justify="right", style="cyan")
-        table.add_column("文件路径", style="white")
+        table.add_column("文件位置", style="white")
         
         for i, file_info in enumerate(result.largest_files[:top_n], 1):
             size_str = format_size(file_info.size)
-            table.add_row(str(i), size_str, file_info.path)
+            display_path = self._shorten_path(file_info.path)
+            table.add_row(str(i), size_str, display_path)
         
         self.console.print(table)
     
-    def find_duplicates(self, path: str, progress_callback=None) -> list[DuplicateGroup]:
-        """查找重复文件
+    def _shorten_path(self, path: str, max_len: int = 60) -> str:
+        """缩短路径显示"""
+        if len(path) <= max_len:
+            return path
+        
+        # 保留前面的盘符和后面的文件名
+        parts = path.split(os.sep)
+        if len(parts) > 3:
+            return f"{parts[0]}{os.sep}...{os.sep}{parts[-2]}{os.sep}{parts[-1]}"
+        return path
+    
+    def find_duplicates(self, path: str, progress_callback=None) -> list:
+        """查找重复文件（内容一模一样的文件）
         
         Args:
             path: 要扫描的路径
             progress_callback: 进度回调函数
             
         Returns:
-            list[DuplicateGroup]: 重复文件组列表
+            list: 重复文件组列表
         """
         # 第一步：按大小分组
-        size_groups: dict[int, list[str]] = defaultdict(list)
+        size_groups: dict = defaultdict(list)
         
         for root, _, files in os.walk(path):
             for filename in files:
@@ -153,10 +161,10 @@ class DiskAnalyzer:
         }
         
         # 第二步：计算哈希值
-        duplicate_groups: list[DuplicateGroup] = []
+        duplicate_groups: list = []
         
         for size, files in potential_duplicates.items():
-            hash_groups: dict[str, list[str]] = defaultdict(list)
+            hash_groups: dict = defaultdict(list)
             
             for filepath in files:
                 if progress_callback:
@@ -188,16 +196,16 @@ class DiskAnalyzer:
                 md5.update(chunk)
         return md5.hexdigest()
     
-    def generate_cleanup_suggestions(self, path: str) -> list[CleanupSuggestion]:
+    def generate_cleanup_suggestions(self, path: str) -> list:
         """生成清理建议
         
         Args:
             path: 要分析的路径
             
         Returns:
-            list[CleanupSuggestion]: 清理建议列表
+            list: 清理建议列表
         """
-        suggestions: list[CleanupSuggestion] = []
+        suggestions: list = []
         
         for root, dirs, files in os.walk(path):
             # 检查缓存目录
@@ -209,11 +217,11 @@ class DiskAnalyzer:
                     if pattern in dirname:
                         try:
                             dir_size = self._get_dir_size(dirpath)
-                            if dir_size > 1024 * 1024:  # 大于 1MB
+                            if dir_size > 1024 * 1024 * 10:  # 大于 10MB
                                 suggestions.append(CleanupSuggestion(
                                     path=dirpath,
                                     size=dir_size,
-                                    reason=f"缓存目录 ({pattern})",
+                                    reason="缓存文件（可以安全删除）",
                                     is_dir=True
                                 ))
                                 dirs.remove(dirname)  # 跳过进入这个目录
@@ -229,7 +237,7 @@ class DiskAnalyzer:
                             suggestions.append(CleanupSuggestion(
                                 path=dirpath,
                                 size=dir_size,
-                                reason=f"临时/缓存目录 ({dirname})",
+                                reason="临时文件（可以安全删除）",
                                 is_dir=True
                             ))
                             dirs.remove(dirname)
@@ -246,10 +254,24 @@ class DiskAnalyzer:
                     try:
                         size = os.path.getsize(filepath)
                         if size > 100 * 1024 * 1024:  # 大于 100MB
+                            # 根据扩展名给出更友好的描述
+                            reason_map = {
+                                ".exe": "安装程序",
+                                ".msi": "安装程序",
+                                ".zip": "压缩文件",
+                                ".rar": "压缩文件",
+                                ".7z": "压缩文件",
+                                ".mp4": "视频文件",
+                                ".mkv": "视频文件",
+                                ".avi": "视频文件",
+                                ".mov": "视频文件",
+                                ".iso": "光盘镜像文件",
+                            }
+                            reason = reason_map.get(ext, "大文件")
                             suggestions.append(CleanupSuggestion(
                                 path=filepath,
                                 size=size,
-                                reason=f"大文件类型 ({ext})"
+                                reason=reason
                             ))
                     except (OSError, PermissionError):
                         pass
@@ -270,41 +292,43 @@ class DiskAnalyzer:
                     continue
         return total
     
-    def print_duplicates(self, duplicates: list[DuplicateGroup]) -> None:
-        """打印重复文件报告"""
+    def print_duplicates(self, duplicates: list) -> None:
+        """打印重复文件报告（简化中文）"""
         if not duplicates:
-            self.console.print("[green]✓ 未发现重复文件[/green]")
+            self.console.print("[green]✓ 没找到重复的文件[/green]")
             return
         
         total_wasted = sum(g.wasted_space for g in duplicates)
         
         # 打印摘要
         self.console.print(Panel(
-            f"[bold]发现 {len(duplicates)} 组重复文件[/bold]\n"
-            f"可节省空间: [cyan]{format_size(total_wasted)}[/cyan]",
-            title="🔍 重复文件检测"
+            f"[bold]找到 {len(duplicates)} 组一模一样的文件[/bold]\n"
+            f"如果删除重复的文件，你可以释放 [cyan]{format_size(total_wasted)}[/cyan] 的空间！",
+            title="🔍 重复文件检测结果"
         ))
         self.console.print()
         
         # 打印每组
-        for i, group in enumerate(duplicates[:20], 1):  # 最多显示 20 组
-            self.console.print(f"[bold yellow]组 {i}:[/] 浪费空间: [cyan]{format_size(group.wasted_space)}[/cyan]")
-            for filepath in group.files:
-                self.console.print(f"  • {filepath}")
+        for i, group in enumerate(duplicates[:10], 1):  # 最多显示 10 组
+            self.console.print(f"[bold yellow]第 {i} 组:[/] 可以释放 {format_size(group.wasted_space)} 的空间")
+            self.console.print(f"  [green]保留（第1个）:[/green] {self._shorten_path(group.files[0])}")
+            for filepath in group.files[1:]:
+                idx = group.files.index(filepath) + 1
+                self.console.print(f"  [dim]可以删除（第{idx}个）:[/dim] {self._shorten_path(filepath)}")
             self.console.print()
     
-    def print_cleanup_suggestions(self, suggestions: list[CleanupSuggestion]) -> None:
-        """打印清理建议"""
+    def print_cleanup_suggestions(self, suggestions: list) -> None:
+        """打印清理建议（简化中文）"""
         if not suggestions:
-            self.console.print("[green]✓ 未发现可清理项目[/green]")
+            self.console.print("[green]✓ 没找到可以清理的文件[/green]")
             return
         
         total_size = sum(s.size for s in suggestions)
         
         # 打印摘要
         self.console.print(Panel(
-            f"[bold]发现 {len(suggestions)} 个可清理项目[/bold]\n"
-            f"可释放空间: [cyan]{format_size(total_size)}[/cyan]",
+            f"[bold]找到 {len(suggestions)} 个可以清理的项目[/bold]\n"
+            f"如果清理这些项目，你可以释放 [cyan]{format_size(total_size)}[/cyan] 的空间！",
             title="🧹 清理建议"
         ))
         self.console.print()
@@ -314,14 +338,14 @@ class DiskAnalyzer:
         table.add_column("序号", justify="right", style="dim")
         table.add_column("大小", justify="right", style="cyan")
         table.add_column("类型", style="yellow")
-        table.add_column("路径", style="white")
+        table.add_column("位置", style="white")
         
         for i, suggestion in enumerate(suggestions, 1):
             table.add_row(
                 str(i),
                 format_size(suggestion.size),
                 suggestion.reason,
-                suggestion.path
+                self._shorten_path(suggestion.path)
             )
         
         self.console.print(table)
